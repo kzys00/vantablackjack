@@ -14,7 +14,14 @@ const PEER_OPTIONS = {
   path: '/',
   secure: true,
   debug: 0,
-} as const;
+  config: {
+    iceServers: [
+      { urls: 'stun:stun.l.google.com:19302' },
+      { urls: 'stun:stun1.l.google.com:19302' },
+      { urls: 'stun:global.stun.twilio.com:3478' },
+    ],
+  },
+};
 
 const QUICKPLAY_SLOTS = [
   'vbj-qp-slot-01',
@@ -271,6 +278,10 @@ export class PeerPvpClient {
         if (settled) return;
         settled = true;
         window.clearTimeout(timer);
+        // Prevent uncaught EventEmitter exceptions if signaling drops after open
+        peer.on('error', () => {
+          // Handled per-operation or via connection close
+        });
         resolve(peer);
       });
 
@@ -332,7 +343,7 @@ export class PeerPvpClient {
 
       const timer = window.setTimeout(() => {
         finish({ status: 'busy' });
-      }, 2400);
+      }, 3500);
 
       const onPeerErr = (err: { type?: string; message?: string }) => {
         if (

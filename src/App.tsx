@@ -1,11 +1,12 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { soundEngine } from './audio/soundEngine';
 import { AchievementsModal } from './components/AchievementsModal';
 import { AchievementToast } from './components/AchievementToast';
-import { GameHUD } from './components/GameHUD';
+import { GameHUD, PvpHudInfo } from './components/GameHUD';
+import { OnlineModal } from './components/OnlineModal';
 import { RulesModal } from './components/RulesModal';
 import { ShopModal } from './components/ShopModal';
-import { StatusModal } from './components/StatusModal';
+import { PvpStatusModalInfo, StatusModal } from './components/StatusModal';
 import { TitleScreen } from './components/TitleScreen';
 import {
   ACHIEVEMENTS,
@@ -14,6 +15,19 @@ import {
   loadUnlockedAchievements,
   saveUnlockedAchievements,
 } from './game/achievements';
+import {
+  applyPvpAction,
+  buildGuestWireSnapshot,
+  buildHostSnapshot,
+  createInitialPvpMatch,
+  normalizeRoomCode,
+  PvpAction,
+  PvpMatchMode,
+  PvpMatchState,
+  PvpRole,
+  PvpWireSnapshot,
+  toViewerGameState,
+} from './game/pvp';
 import {
   advanceToNextStage,
   applyFlashlight,
@@ -35,10 +49,35 @@ import {
   toggleBettingItem,
   usePureWhiteCard,
 } from './game/rules';
-import { AchievementDef, Difficulty, GameState, ItemId } from './game/types';
+import {
+  AchievementDef,
+  Difficulty,
+  GameState,
+  ItemId,
+  TargetingMode,
+} from './game/types';
+import { PeerPvpClient, PeerStatusSnapshot } from './network/peerClient';
 import { TableScene } from './three/TableScene';
 
 type ShellMode = 'title' | 'playing' | 'paused';
+
+interface PvpSessionMeta {
+  role: PvpRole;
+  mode: PvpMatchMode;
+  roomCode: string | null;
+  localName: string;
+  remoteName: string;
+}
+
+const INITIAL_PEER_STATUS: PeerStatusSnapshot = {
+  phase: 'idle',
+  mode: null,
+  role: null,
+  roomCode: null,
+  statusText: '',
+  errorText: null,
+  remoteName: null,
+};
 
 export default function App() {
   const canvasMountRef = useRef<HTMLDivElement | null>(null);
@@ -52,12 +91,33 @@ export default function App() {
     return 'title';
   });
 
+  const [urlRoomCode] = useState<string>(() => {
+    if (typeof window === 'undefined') return '';
+    const params = new URLSearchParams(window.location.search);
+    return normalizeRoomCode(params.get('room') || '');
+  });
+
   const [gameState, setGameState] = useState<GameState>(() =>
     createInitialGameState(),
   );
   const [muted, setMuted] = useState(false);
   const [showAchievements, setShowAchievements] = useState(false);
   const [showRules, setShowRules] = useState(false);
+  const [showOnline, setShowOnline] = useState<boolean>(() => Boolean(urlRoomCode));
+  const [playerName, setPlayerName] = useState<string>(() => {
+    if (typeof window === 'undefined') return 'NOCTURNE';
+    return window.localStorage.getItem('vantablackjack_player_name') || 'NOCTURNE';
+  });
+  const [peerStatus, setPeerStatus] =
+    useState<PeerStatusSnapshot>(INITIAL_PEER_STATUS);
+  const [pvpSession, setPvpSession] = useState<PvpSessionMeta | null>(null);
+  const [pvpWireSnapshot, setPvpWireSnapshot] =
+    useState<PvpWireSnapshot | null>(null);
+  const [pvpLocalTargeting, setPvpLocalTargeting] =
+    useState<TargetingMode>(null);
+  const [pvpLocalShopOpen, setPvpLocalShopOpen] = useState(false);
+  const [pvpDisconnected, setPvpDisconnected] = useState(false);
+
   const [unlockedAchievements, setUnlockedAchievements] = useState<string[]>(() =>
     loadUnlockedAchievements(),
   );
@@ -69,8 +129,36 @@ export default function App() {
     y: number;
   } | null>(null);
 
-  const gameStateRef = useRef(gameState);
-  gameStateRef.current = gameState;
+  const peerClientRef = useRef<PeerPvpClient | null>(null);
+  const pvpHostMatchRef = useRef<PvpMatchState | null>(null);
+  const pvpSessionRef = useRef<PvpSessionMeta | null>(null);
+  pvpSessionRef.current = pvpSession;
+  const pvpSnapshotRef = useRef<PvpWireSnapshot | null>(null);
+  pvpSnapshotRef.current = pvpWireSnapshot;
+  const pvpTargetingRef = useRef<TargetingMode>(null);
+  pvpTargetingRef.current = pvpLocalTargeting;
+
+  const effectiveGameState = useMemo<GameState>(() => {
+    if (pvpSession && pvpWireSnapshot) {
+      return toViewerGameState(
+        pvpWireSnapshot,
+        pvpSession.role,
+        pvpLocalTargeting,
+        pvpLocalShopOpen,
+      );
+    }
+    return gameState;
+  }, [
+    gameState,
+    pvpLocalShopOpen,
+    pvpLocalTargeting,
+    pvpSession,
+    pvpWireSnapshot,
+  ]);
+
+  const gameStateRef = useRef(effectiveGameState);
+  gameStateRef.current = effectiveGameState;
+  const prevPvpViewRef = useRef<GameState | null>(null);
   const shellModeRef = useRef(shellMode);
   shellModeRef.current = shellMode;
   const unlockedRef = useRef(unlockedAchievements);
@@ -120,8 +208,8 @@ export default function App() {
     } else if (shellMode === 'paused') {
       bodyState = 'paused';
     } else if (
-      gameState.phase === 'gameOver' ||
-      gameState.phase === 'victory'
+      effectiveGameState.phase === 'gameOver' ||
+      effectiveGameState.phase === 'victory'
     ) {
       bodyState = 'gameover';
     } else {
@@ -131,22 +219,271 @@ export default function App() {
     soundEngine.setPaused(shellMode === 'paused');
 
     if (sceneRef.current) {
-      sceneRef.current.syncState(gameState, shellMode === 'title');
+      sceneRef.current.syncState(effectiveGameState, shellMode === 'title');
     }
-  }, [gameState, shellMode]);
+  }, [effectiveGameState, shellMode]);
+
+  // Trigger subtle audio & 3D animations when PvP snapshot transitions
+  useEffect(() => {
+    if (!pvpSession || !pvpWireSnapshot) {
+      prevPvpViewRef.current = null;
+      return;
+    }
+    const prev = prevPvpViewRef.current;
+    const curr = toViewerGameState(
+      pvpWireSnapshot,
+      pvpSession.role,
+      pvpLocalTargeting,
+      pvpLocalShopOpen,
+    );
+    prevPvpViewRef.current = curr;
+
+    if (pvpWireSnapshot.phase !== 'roundEnd') {
+      setPvpLocalShopOpen(false);
+    }
+    if (
+      pvpWireSnapshot.phase !== 'playing' ||
+      pvpWireSnapshot.activeTurn !== pvpSession.role
+    ) {
+      setPvpLocalTargeting(null);
+    }
+
+    if (!prev) return;
+
+    if (curr.shuffleCount > prev.shuffleCount) {
+      soundEngine.playShuffle();
+      sceneRef.current?.triggerDeckShuffle();
+    }
+    if (curr.playerHand.length > prev.playerHand.length) {
+      soundEngine.playCardSlide();
+    }
+    if (curr.dealerHand.length > prev.dealerHand.length) {
+      soundEngine.playCardSlide();
+    }
+    if (
+      curr.abyssResetTriggeredThisRound &&
+      !prev.abyssResetTriggeredThisRound
+    ) {
+      soundEngine.playAbyssReset();
+    }
+    if (curr.totalRoundsPlayed > prev.totalRoundsPlayed) {
+      if (curr.roundOutcome === 'skipped') {
+        soundEngine.playWhiteCardFlash();
+        sceneRef.current?.triggerWhiteCardFlash(
+          curr.opponentUsedWhiteCard ? 'opponent' : 'player',
+        );
+      } else if (isWinOutcome(curr.roundOutcome)) {
+        soundEngine.playCardFlip();
+        window.setTimeout(() => soundEngine.playWin(), 180);
+      } else if (curr.roundOutcome === 'lose') {
+        soundEngine.playCardFlip();
+        window.setTimeout(() => soundEngine.playLose(), 180);
+      } else {
+        soundEngine.playCardFlip();
+      }
+      if (curr.soulRescuedThisRound) {
+        window.setTimeout(() => soundEngine.playSoulExchange(), 280);
+      }
+      const pEval = evaluateHand(curr.playerHand);
+      checkAndGrantAchievements(curr, {
+        playerTotal: pEval.total,
+        isNaturalBlackjack: pEval.isBlackjack,
+        soulRecovered:
+          isWinOutcome(curr.roundOutcome) &&
+          curr.soulChipActive &&
+          prev.soul < prev.maxSoul,
+        ticketProtectedLoss:
+          curr.roundOutcome === 'lose' && curr.substituteTicketActive,
+      });
+    }
+  }, [
+    checkAndGrantAchievements,
+    pvpLocalShopOpen,
+    pvpLocalTargeting,
+    pvpSession,
+    pvpWireSnapshot,
+  ]);
+
+  const commitHostPvpMatch = useCallback((nextMatch: PvpMatchState) => {
+    pvpHostMatchRef.current = nextMatch;
+    const hostSnap = buildHostSnapshot(nextMatch);
+    const guestSnap = buildGuestWireSnapshot(nextMatch);
+    setPvpWireSnapshot(hostSnap);
+    peerClientRef.current?.sendSnapshot(guestSnap);
+  }, []);
+
+  const dispatchPvpAction = useCallback(
+    (action: PvpAction) => {
+      const session = pvpSessionRef.current;
+      if (!session) return;
+      if (session.role === 'host') {
+        const current = pvpHostMatchRef.current;
+        if (!current) return;
+        const next = applyPvpAction(current, 'host', action);
+        if (next !== current) {
+          commitHostPvpMatch(next);
+        }
+      } else {
+        peerClientRef.current?.sendAction(action);
+      }
+    },
+    [commitHostPvpMatch],
+  );
+
+  // Initialize PeerJS client callbacks cleanly
+  const peerCallbacksRef = useRef({
+    onStatusChange: (s: PeerStatusSnapshot) => setPeerStatus(s),
+    onConnected: (info: {
+      role: PvpRole;
+      mode: PvpMatchMode;
+      roomCode: string | null;
+      localName: string;
+      remoteName: string;
+    }) => {
+      soundEngine.unlockAndStartBgm();
+      soundEngine.playShuffle();
+      sceneRef.current?.triggerDeckShuffle();
+      setPvpDisconnected(false);
+      setPvpLocalTargeting(null);
+      setPvpLocalShopOpen(false);
+      setPvpSession(info);
+      setShowOnline(false);
+      setShowAchievements(false);
+      setShowRules(false);
+      setShellMode('playing');
+
+      if (info.role === 'host') {
+        const initial = createInitialPvpMatch(
+          info.mode,
+          info.roomCode,
+          info.localName,
+          info.remoteName,
+        );
+        commitHostPvpMatch(initial);
+      } else {
+        const placeholder = createInitialPvpMatch(
+          info.mode,
+          info.roomCode,
+          info.remoteName,
+          info.localName,
+        );
+        setPvpWireSnapshot(buildGuestWireSnapshot(placeholder));
+      }
+    },
+    onActionReceived: (action: PvpAction) => {
+      const current = pvpHostMatchRef.current;
+      if (!current) return;
+      const next = applyPvpAction(current, 'guest', action);
+      if (next !== current) {
+        commitHostPvpMatch(next);
+      }
+    },
+    onSnapshotReceived: (snapshot: PvpWireSnapshot) => {
+      setPvpWireSnapshot(snapshot);
+    },
+    onPeerDisconnected: () => {
+      if (pvpSessionRef.current) {
+        setPvpDisconnected(true);
+      }
+    },
+  });
+
+  peerCallbacksRef.current = {
+    onStatusChange: (s) => setPeerStatus(s),
+    onConnected: peerCallbacksRef.current.onConnected,
+    onActionReceived: peerCallbacksRef.current.onActionReceived,
+    onSnapshotReceived: (snapshot) => setPvpWireSnapshot(snapshot),
+    onPeerDisconnected: () => {
+      if (pvpSessionRef.current) {
+        setPvpDisconnected(true);
+      }
+    },
+  };
+
+  useEffect(() => {
+    const client = new PeerPvpClient({
+      onStatusChange: (s) => peerCallbacksRef.current.onStatusChange(s),
+      onConnected: (info) => peerCallbacksRef.current.onConnected(info),
+      onActionReceived: (a) => peerCallbacksRef.current.onActionReceived(a),
+      onSnapshotReceived: (snap) =>
+        peerCallbacksRef.current.onSnapshotReceived(snap),
+      onPeerDisconnected: () => peerCallbacksRef.current.onPeerDisconnected(),
+    });
+    peerClientRef.current = client;
+    return () => {
+      client.destroy();
+      peerClientRef.current = null;
+    };
+  }, []);
+
+  const persistPlayerName = useCallback((rawName: string) => {
+    const cleaned = rawName.trim().slice(0, 14) || 'NOCTURNE';
+    setPlayerName(cleaned);
+    if (typeof window !== 'undefined') {
+      try {
+        window.localStorage.setItem('vantablackjack_player_name', cleaned);
+      } catch {
+        // Ignore storage error
+      }
+    }
+    return cleaned;
+  }, []);
+
+  const handleStartQuickPlay = useCallback(
+    (rawName: string) => {
+      soundEngine.unlockAndStartBgm();
+      const name = persistPlayerName(rawName);
+      void peerClientRef.current?.startQuickPlay(name);
+    },
+    [persistPlayerName],
+  );
+
+  const handleCreateRoom = useCallback(
+    (rawName: string, customCode?: string) => {
+      soundEngine.unlockAndStartBgm();
+      const name = persistPlayerName(rawName);
+      void peerClientRef.current?.createRoom(name, customCode);
+    },
+    [persistPlayerName],
+  );
+
+  const handleJoinRoom = useCallback(
+    (roomCode: string, rawName: string) => {
+      soundEngine.unlockAndStartBgm();
+      const name = persistPlayerName(rawName);
+      void peerClientRef.current?.joinRoom(roomCode, name);
+    },
+    [persistPlayerName],
+  );
+
+  const handleCancelOnline = useCallback(() => {
+    peerClientRef.current?.destroy();
+    setPeerStatus(INITIAL_PEER_STATUS);
+  }, []);
 
   // Handlers invoked from UI & 3D raycasting
   const handleStart = useCallback(() => {
+    peerClientRef.current?.destroy();
+    pvpHostMatchRef.current = null;
+    setPvpSession(null);
+    setPvpWireSnapshot(null);
+    setPvpDisconnected(false);
+    setPeerStatus(INITIAL_PEER_STATUS);
     soundEngine.unlockAndStartBgm();
     soundEngine.playShuffle();
     sceneRef.current?.triggerDeckShuffle();
     setShellMode('playing');
     setShowAchievements(false);
     setShowRules(false);
+    setShowOnline(false);
   }, []);
 
   const handleShuffle = useCallback(() => {
     soundEngine.unlockAndStartBgm();
+    if (pvpSessionRef.current) {
+      dispatchPvpAction({ type: 'shuffle' });
+      return;
+    }
     setGameState((prev) => {
       const next = shuffleDeck(prev);
       if (next !== prev) {
@@ -154,7 +491,7 @@ export default function App() {
       }
       return next;
     });
-  }, []);
+  }, [dispatchPvpAction]);
 
   const handleToggleMute = useCallback(() => {
     soundEngine.unlockAndStartBgm();
@@ -165,14 +502,21 @@ export default function App() {
     });
   }, []);
 
-  const handleChangeBet = useCallback((bet: number) => {
-    soundEngine.unlockAndStartBgm();
-    soundEngine.playChipClick();
-    setGameState((prev) => ({
-      ...prev,
-      currentBet: clampBet(bet, prev.chips),
-    }));
-  }, []);
+  const handleChangeBet = useCallback(
+    (bet: number) => {
+      soundEngine.unlockAndStartBgm();
+      soundEngine.playChipClick();
+      if (pvpSessionRef.current) {
+        dispatchPvpAction({ type: 'setBet', bet });
+        return;
+      }
+      setGameState((prev) => ({
+        ...prev,
+        currentBet: clampBet(bet, prev.chips),
+      }));
+    },
+    [dispatchPvpAction],
+  );
 
   const handleChangeDifficulty = useCallback((difficulty: Difficulty) => {
     soundEngine.unlockAndStartBgm();
@@ -182,6 +526,11 @@ export default function App() {
 
   const handleDeal = useCallback(() => {
     soundEngine.unlockAndStartBgm();
+    if (pvpSessionRef.current) {
+      soundEngine.playChipClick();
+      dispatchPvpAction({ type: 'lockBet' });
+      return;
+    }
     setGameState((prev) => {
       const next = dealRound(prev);
       if (next !== prev) {
@@ -198,10 +547,15 @@ export default function App() {
       }
       return next;
     });
-  }, []);
+  }, [dispatchPvpAction]);
 
   const handleHit = useCallback(() => {
     soundEngine.unlockAndStartBgm();
+    if (pvpSessionRef.current) {
+      setPvpLocalTargeting(null);
+      dispatchPvpAction({ type: 'hit' });
+      return;
+    }
     setGameState((prev) => {
       const res = playerHit(prev);
       if (res.state === prev) return prev;
@@ -231,10 +585,16 @@ export default function App() {
       });
       return res.state;
     });
-  }, [checkAndGrantAchievements]);
+  }, [checkAndGrantAchievements, dispatchPvpAction]);
 
   const handleStand = useCallback(() => {
     soundEngine.unlockAndStartBgm();
+    if (pvpSessionRef.current) {
+      setPvpLocalTargeting(null);
+      soundEngine.playCardFlip();
+      dispatchPvpAction({ type: 'stand' });
+      return;
+    }
     setGameState((prev) => {
       const next = playerStand(prev);
       if (next === prev) return prev;
@@ -269,12 +629,44 @@ export default function App() {
       });
       return next;
     });
-  }, [checkAndGrantAchievements]);
+  }, [checkAndGrantAchievements, dispatchPvpAction]);
 
   const handleClick3DItem = useCallback(
     (itemId: ItemId) => {
       soundEngine.unlockAndStartBgm();
       const prev = gameStateRef.current;
+
+      if (pvpSessionRef.current) {
+        if (itemId === 'substituteTicket' || itemId === 'soulChip') {
+          if (prev.phase !== 'betting') return;
+          if (itemId === 'soulChip') soundEngine.playChipClick();
+          else soundEngine.playTicketPlace();
+          dispatchPvpAction({ type: 'toggleBettingItem', item: itemId });
+          return;
+        }
+        if (itemId === 'whiteCard') {
+          if (
+            prev.phase !== 'betting' &&
+            prev.phase !== 'playerTurn' &&
+            prev.phase !== 'targeting'
+          ) {
+            return;
+          }
+          if (prev.inventory.whiteCard <= 0) return;
+          setPvpLocalTargeting(null);
+          dispatchPvpAction({ type: 'useWhiteCard' });
+          return;
+        }
+        if (itemId === 'flashlight' || itemId === 'labelA') {
+          if (prev.phase !== 'playerTurn' && prev.phase !== 'targeting') return;
+          if (prev.inventory[itemId] <= 0) return;
+          if (itemId === 'flashlight') soundEngine.playFlashlightClick();
+          else soundEngine.playCardFlip();
+          setPvpLocalTargeting((cur) => (cur === itemId ? null : itemId));
+          return;
+        }
+        return;
+      }
 
       if (itemId === 'substituteTicket' || itemId === 'soulChip') {
         const next = toggleBettingItem(prev, itemId);
@@ -309,7 +701,7 @@ export default function App() {
         }
       }
     },
-    [checkAndGrantAchievements],
+    [checkAndGrantAchievements, dispatchPvpAction],
   );
 
   const handleClick3DCardTarget = useCallback(
@@ -322,6 +714,25 @@ export default function App() {
     ) => {
       const prev = gameStateRef.current;
       if (prev.phase !== 'targeting') return;
+
+      if (pvpSessionRef.current) {
+        if (prev.targetingMode === 'flashlight' && typeof target === 'string') {
+          soundEngine.playFlashlightClick();
+          sceneRef.current?.triggerFlashlightBeam(target, 'player');
+          setPvpLocalTargeting(null);
+          dispatchPvpAction({ type: 'useFlashlight', target });
+        } else if (
+          prev.targetingMode === 'labelA' &&
+          typeof target === 'object' &&
+          'playerCardId' in target
+        ) {
+          soundEngine.playStickerApply();
+          sceneRef.current?.triggerLabelAAnimation(target.playerCardId, 'player');
+          setPvpLocalTargeting(null);
+          dispatchPvpAction({ type: 'useLabelA', cardId: target.playerCardId });
+        }
+        return;
+      }
 
       if (prev.targetingMode === 'flashlight' && typeof target === 'string') {
         const next = applyFlashlight(prev, target);
@@ -345,7 +756,7 @@ export default function App() {
         }
       }
     },
-    [checkAndGrantAchievements],
+    [checkAndGrantAchievements, dispatchPvpAction],
   );
 
   const sceneCallbacksRef = useRef({
@@ -394,10 +805,16 @@ export default function App() {
       }
 
       if (mode === 'title') {
+        if (e.key === 'Escape' && showOnline) {
+          handleCancelOnline();
+          setShowOnline(false);
+          return;
+        }
         if (
           (e.key === 'Enter' || e.key === ' ') &&
           !showAchievements &&
-          !showRules
+          !showRules &&
+          !showOnline
         ) {
           e.preventDefault();
           handleStart();
@@ -415,16 +832,20 @@ export default function App() {
           return;
         }
         if (st.phase === 'targeting' && e.key === 'Escape') {
-          setGameState((prev) => cancelTargeting(prev));
+          if (pvpSessionRef.current) {
+            setPvpLocalTargeting(null);
+          } else {
+            setGameState((prev) => cancelTargeting(prev));
+          }
           return;
         }
-        if (st.phase !== 'gameOver' && st.phase !== 'victory') {
+        if (st.phase !== 'gameOver' && st.phase !== 'victory' && !pvpDisconnected) {
           setShellMode((prev) => (prev === 'paused' ? 'playing' : 'paused'));
         }
         return;
       }
 
-      if (mode !== 'playing' || showAchievements || showRules) return;
+      if (mode !== 'playing' || showAchievements || showRules || showOnline) return;
 
       if (e.key === 'h' || e.key === 'H') {
         if (st.phase === 'playerTurn' || st.phase === 'targeting') {
@@ -440,11 +861,14 @@ export default function App() {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [
+    handleCancelOnline,
     handleHit,
     handleStand,
     handleStart,
     handleToggleMute,
+    pvpDisconnected,
     showAchievements,
+    showOnline,
     showRules,
   ]);
 
@@ -456,12 +880,25 @@ export default function App() {
   }, []);
 
   const handleReturnTitle = useCallback(() => {
+    peerClientRef.current?.destroy();
+    pvpHostMatchRef.current = null;
+    setPvpSession(null);
+    setPvpWireSnapshot(null);
+    setPvpLocalTargeting(null);
+    setPvpLocalShopOpen(false);
+    setPvpDisconnected(false);
+    setPeerStatus(INITIAL_PEER_STATUS);
     setGameState(createInitialGameState(Math.random, gameStateRef.current.difficulty));
     setShellMode('title');
   }, []);
 
   const handleBuyShopItem = useCallback(
     (itemId: ItemId) => {
+      if (pvpSessionRef.current) {
+        soundEngine.playChipClick();
+        dispatchPvpAction({ type: 'buyShopItem', item: itemId });
+        return;
+      }
       setGameState((prev) => {
         const next = buyShopItem(prev, itemId);
         if (next !== prev) {
@@ -471,10 +908,16 @@ export default function App() {
         return next;
       });
     },
-    [checkAndGrantAchievements],
+    [checkAndGrantAchievements, dispatchPvpAction],
   );
 
   const handleNextRound = useCallback(() => {
+    if (pvpSessionRef.current) {
+      soundEngine.playCardSlide();
+      setPvpLocalShopOpen(false);
+      dispatchPvpAction({ type: 'readyNextRound' });
+      return;
+    }
     setGameState((prev) => {
       const next = proceedNextRound(prev);
       if (next.shuffleCount > prev.shuffleCount) {
@@ -484,12 +927,63 @@ export default function App() {
       }
       return next;
     });
-  }, []);
+  }, [dispatchPvpAction]);
 
   const handleAdvanceStage = useCallback(() => {
     soundEngine.playShuffle();
     setGameState((prev) => advanceToNextStage(prev));
   }, []);
+
+  const pvpHudInfo = useMemo<PvpHudInfo | null>(() => {
+    if (!pvpSession || !pvpWireSnapshot) return null;
+    const mySeat =
+      pvpSession.role === 'host' ? pvpWireSnapshot.host : pvpWireSnapshot.guest;
+    const oppSeat =
+      pvpSession.role === 'host' ? pvpWireSnapshot.guest : pvpWireSnapshot.host;
+    return {
+      mode: pvpSession.mode,
+      role: pvpSession.role,
+      roomCode: pvpSession.roomCode,
+      localName: pvpSession.localName,
+      remoteName: pvpSession.remoteName,
+      isMyTurn:
+        pvpWireSnapshot.phase === 'playing' &&
+        pvpWireSnapshot.activeTurn === pvpSession.role,
+      myBetLocked: mySeat.betLocked,
+      oppBetLocked: oppSeat.betLocked,
+      oppBet: oppSeat.currentBet,
+      myReadyNext: mySeat.readyForNextRound,
+      oppReadyNext: oppSeat.readyForNextRound,
+    };
+  }, [pvpSession, pvpWireSnapshot]);
+
+  const pvpStatusModalInfo = useMemo<PvpStatusModalInfo | null>(() => {
+    if (!pvpSession || !pvpWireSnapshot) return null;
+    const mySeat =
+      pvpSession.role === 'host' ? pvpWireSnapshot.host : pvpWireSnapshot.guest;
+    const oppSeat =
+      pvpSession.role === 'host' ? pvpWireSnapshot.guest : pvpWireSnapshot.host;
+    return {
+      mode: pvpSession.mode,
+      remoteName: pvpSession.remoteName,
+      disconnected: pvpDisconnected,
+      myRematchRequested: mySeat.rematchRequested,
+      oppRematchRequested: oppSeat.rematchRequested,
+      onRequestRematch: () => dispatchPvpAction({ type: 'requestRematch' }),
+    };
+  }, [dispatchPvpAction, pvpDisconnected, pvpSession, pvpWireSnapshot]);
+
+  const activeStatusModalMode: 'paused' | 'stageClear' | 'victory' | 'gameOver' | null =
+    shellMode === 'paused'
+      ? 'paused'
+      : shellMode === 'playing' && pvpSession && pvpDisconnected
+        ? 'gameOver'
+        : shellMode === 'playing' &&
+            (effectiveGameState.phase === 'stageClear' ||
+              effectiveGameState.phase === 'victory' ||
+              effectiveGameState.phase === 'gameOver')
+          ? effectiveGameState.phase
+          : null;
 
   return (
     <div className="relative w-full h-full overflow-hidden bg-[#030304]">
@@ -509,6 +1003,10 @@ export default function App() {
           muted={muted}
           onChangeDifficulty={handleChangeDifficulty}
           onStart={handleStart}
+          onOpenOnline={() => {
+            soundEngine.unlockAndStartBgm();
+            setShowOnline(true);
+          }}
           onOpenAchievements={() => setShowAchievements(true)}
           onOpenRules={() => setShowRules(true)}
           onToggleMute={handleToggleMute}
@@ -518,16 +1016,29 @@ export default function App() {
       {/* Active Gameplay HUD */}
       {shellMode === 'playing' && (
         <GameHUD
-          state={gameState}
+          state={effectiveGameState}
           muted={muted}
+          pvpInfo={pvpHudInfo}
           hoverTooltip={hoverTooltip}
           onChangeBet={handleChangeBet}
           onShuffle={handleShuffle}
           onDeal={handleDeal}
           onHit={handleHit}
           onStand={handleStand}
-          onCancelTargeting={() => setGameState((prev) => cancelTargeting(prev))}
-          onOpenShop={() => setGameState((prev) => openShop(prev))}
+          onCancelTargeting={() => {
+            if (pvpSessionRef.current) {
+              setPvpLocalTargeting(null);
+            } else {
+              setGameState((prev) => cancelTargeting(prev));
+            }
+          }}
+          onOpenShop={() => {
+            if (pvpSessionRef.current) {
+              setPvpLocalShopOpen(true);
+            } else {
+              setGameState((prev) => openShop(prev));
+            }
+          }}
           onNextRound={handleNextRound}
           onToggleMute={handleToggleMute}
           onPause={() => setShellMode('paused')}
@@ -537,40 +1048,46 @@ export default function App() {
       )}
 
       {/* Inter-round Shop Modal */}
-      {shellMode === 'playing' && gameState.phase === 'shop' && (
+      {shellMode === 'playing' && effectiveGameState.phase === 'shop' && (
         <ShopModal
-          chips={gameState.chips}
-          inventory={gameState.inventory}
-          message={gameState.roundMessage}
+          chips={effectiveGameState.chips}
+          inventory={effectiveGameState.inventory}
+          message={effectiveGameState.roundMessage}
           onBuy={handleBuyShopItem}
           onContinue={handleNextRound}
         />
       )}
 
       {/* Pause / Stage Clear / Victory / Game Over Modals */}
-      {shellMode === 'paused' && (
+      {activeStatusModalMode && (
         <StatusModal
-          mode="paused"
-          state={gameState}
+          mode={activeStatusModalMode}
+          state={effectiveGameState}
+          pvpStatus={pvpStatusModalInfo}
           onChangeDifficulty={handleChangeDifficulty}
           onResume={() => setShellMode('playing')}
+          onAdvanceStage={handleAdvanceStage}
           onRestart={handleRestart}
           onReturnTitle={handleReturnTitle}
         />
       )}
 
-      {shellMode === 'playing' &&
-        (gameState.phase === 'stageClear' ||
-          gameState.phase === 'victory' ||
-          gameState.phase === 'gameOver') && (
-          <StatusModal
-            mode={gameState.phase}
-            state={gameState}
-            onAdvanceStage={handleAdvanceStage}
-            onRestart={handleRestart}
-            onReturnTitle={handleReturnTitle}
-          />
-        )}
+      {/* Online PvP Modal (PeerJS Quick Play + Room Match) */}
+      {showOnline && shellMode === 'title' && (
+        <OnlineModal
+          initialRoomCode={urlRoomCode}
+          initialPlayerName={playerName}
+          status={peerStatus}
+          onStartQuickPlay={handleStartQuickPlay}
+          onCreateRoom={handleCreateRoom}
+          onJoinRoom={handleJoinRoom}
+          onCancel={handleCancelOnline}
+          onClose={() => {
+            handleCancelOnline();
+            setShowOnline(false);
+          }}
+        />
+      )}
 
       {/* Achievements & Rules Modals */}
       {showAchievements && (

@@ -2,9 +2,19 @@ import React from 'react';
 import { DIFFICULTY_META, OPPONENTS } from '../game/rules';
 import { Difficulty, GameState } from '../game/types';
 
+export interface PvpStatusModalInfo {
+  mode: 'quickplay' | 'room';
+  remoteName: string;
+  disconnected: boolean;
+  myRematchRequested: boolean;
+  oppRematchRequested: boolean;
+  onRequestRematch: () => void;
+}
+
 interface StatusModalProps {
   mode: 'paused' | 'stageClear' | 'victory' | 'gameOver';
   state: GameState;
+  pvpStatus?: PvpStatusModalInfo | null;
   onChangeDifficulty?: (difficulty: Difficulty) => void;
   onResume?: () => void;
   onAdvanceStage?: () => void;
@@ -17,6 +27,7 @@ const DIFFICULTY_ORDER: Difficulty[] = ['easy', 'normal', 'hard'];
 export const StatusModal: React.FC<StatusModalProps> = ({
   mode,
   state,
+  pvpStatus = null,
   onChangeDifficulty,
   onResume,
   onAdvanceStage,
@@ -25,8 +36,13 @@ export const StatusModal: React.FC<StatusModalProps> = ({
 }) => {
   const opponent = OPPONENTS[state.stage - 1] ?? OPPONENTS[0];
 
-  const kicker =
-    mode === 'paused'
+  const kicker = pvpStatus
+    ? pvpStatus.disconnected
+      ? 'CONNECTION LOST'
+      : mode === 'paused'
+        ? `ONLINE MATCH · ${pvpStatus.mode === 'room' ? 'ROOM' : 'QUICK PLAY'}`
+        : 'ONLINE MATCH RESULT'
+    : mode === 'paused'
       ? 'TABLE SUSPENDED'
       : mode === 'stageClear'
         ? `STAGE ${state.stage} CLEARED`
@@ -36,14 +52,31 @@ export const StatusModal: React.FC<StatusModalProps> = ({
             ? 'CONSUMED BY 99.965% DARKNESS'
             : 'TREASURY EXHAUSTED';
 
-  const title =
-    mode === 'paused'
+  const title = pvpStatus
+    ? pvpStatus.disconnected
+      ? 'DISCONNECTED'
+      : mode === 'paused'
+        ? 'PAUSED'
+        : mode === 'victory'
+          ? 'VICTORY'
+          : 'DEFEAT'
+    : mode === 'paused'
       ? 'PAUSED'
       : mode === 'stageClear'
         ? 'NEXT NIGHT'
         : mode === 'victory'
           ? 'DAWN OF VANTABLACK'
           : 'GAME OVER';
+
+  const bodyCopy = pvpStatus
+    ? pvpStatus.disconnected
+      ? `${pvpStatus.remoteName} との通信が切断されました。`
+      : mode === 'paused'
+        ? `${pvpStatus.remoteName} とのオンライン対局中です。`
+        : state.roundMessage
+    : mode === 'paused'
+      ? `${opponent.nameJa}との対局を一時停止しています。`
+      : state.roundMessage;
 
   return (
     <div
@@ -60,19 +93,17 @@ export const StatusModal: React.FC<StatusModalProps> = ({
           {title}
         </h2>
         <p className="mt-3 text-xs sm:text-sm leading-relaxed text-[#b2aca0]">
-          {mode === 'paused'
-            ? `${opponent.nameJa}との対局を一時停止しています。`
-            : state.roundMessage}
+          {bodyCopy}
         </p>
 
         {/* 4 crisp tabular-nums stat tiles */}
         <div className="mt-6 grid grid-cols-2 sm:grid-cols-4 gap-2.5 border-y border-[#e6e2d8]/15 py-4">
           <div>
             <div className="text-[10px] tracking-[0.2em] uppercase text-[#878176]">
-              STAGE
+              {pvpStatus ? 'ROUND' : 'STAGE'}
             </div>
             <div className="mt-1 font-mono-num text-lg text-[#ebe6dc]">
-              {state.stage}/{OPPONENTS.length}
+              {pvpStatus ? `R${state.roundInStage}` : `${state.stage}/${OPPONENTS.length}`}
             </div>
           </div>
           <div>
@@ -122,7 +153,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
           </div>
         )}
 
-        {mode === 'paused' && onChangeDifficulty && (
+        {mode === 'paused' && !pvpStatus && onChangeDifficulty && (
           <div className="mt-4 text-left">
             <div className="flex items-center justify-between text-[10px] tracking-[0.2em] uppercase text-[#878176] mb-2">
               <span>DIFFICULTY</span>
@@ -156,6 +187,12 @@ export const StatusModal: React.FC<StatusModalProps> = ({
           </div>
         )}
 
+        {pvpStatus && !pvpStatus.disconnected && pvpStatus.oppRematchRequested && (
+          <p className="mt-4 text-xs text-[#dfd9cc]">
+            {pvpStatus.remoteName} が再戦を希望しています。
+          </p>
+        )}
+
         <div className="mt-6 flex flex-col gap-2.5">
           {mode === 'paused' && onResume && (
             <button
@@ -177,7 +214,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
             </button>
           )}
 
-          {(mode === 'victory' || mode === 'gameOver') && (
+          {(mode === 'victory' || mode === 'gameOver') && !pvpStatus && (
             <button
               type="button"
               data-start="true"
@@ -188,7 +225,25 @@ export const StatusModal: React.FC<StatusModalProps> = ({
             </button>
           )}
 
-          {mode === 'paused' && (
+          {(mode === 'victory' || mode === 'gameOver') &&
+            pvpStatus &&
+            !pvpStatus.disconnected && (
+              <button
+                type="button"
+                onClick={pvpStatus.onRequestRematch}
+                className={`w-full border py-2.5 text-xs font-display tracking-[0.22em] uppercase cursor-pointer ${
+                  pvpStatus.myRematchRequested
+                    ? 'border-[#e6e2d8]/45 bg-[#15151c] text-[#ebe6dc]'
+                    : 'border-[#e8e3d8] bg-[#e8e3d8] text-[#050507] hover:bg-white'
+                }`}
+              >
+                {pvpStatus.myRematchRequested
+                  ? 'WAITING FOR REMATCH...'
+                  : 'REMATCH'}
+              </button>
+            )}
+
+          {mode === 'paused' && !pvpStatus && (
             <button
               type="button"
               onClick={onRestart}
@@ -203,7 +258,7 @@ export const StatusModal: React.FC<StatusModalProps> = ({
             onClick={onReturnTitle}
             className="w-full border border-[#e6e2d8]/20 bg-transparent py-2 text-xs tracking-[0.2em] uppercase text-[#9b9588] hover:border-[#e6e2d8]/50 hover:text-[#ebe6dc] cursor-pointer"
           >
-            RETURN TO TITLE
+            {pvpStatus ? 'LEAVE MATCH' : 'RETURN TO TITLE'}
           </button>
         </div>
       </div>

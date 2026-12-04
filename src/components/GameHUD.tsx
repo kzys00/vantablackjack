@@ -17,9 +17,24 @@ import {
   TrophyLineIcon,
 } from './LineIcons';
 
+export interface PvpHudInfo {
+  mode: 'quickplay' | 'room';
+  role: 'host' | 'guest';
+  roomCode: string | null;
+  localName: string;
+  remoteName: string;
+  isMyTurn: boolean;
+  myBetLocked: boolean;
+  oppBetLocked: boolean;
+  oppBet: number;
+  myReadyNext: boolean;
+  oppReadyNext: boolean;
+}
+
 interface GameHUDProps {
   state: GameState;
   muted: boolean;
+  pvpInfo?: PvpHudInfo | null;
   hoverTooltip: { label: string; subLabel: string; x: number; y: number } | null;
   onChangeBet: (bet: number) => void;
   onShuffle: () => void;
@@ -38,6 +53,7 @@ interface GameHUDProps {
 export const GameHUD: React.FC<GameHUDProps> = ({
   state,
   muted,
+  pvpInfo = null,
   hoverTooltip,
   onChangeBet,
   onShuffle,
@@ -95,15 +111,34 @@ export const GameHUD: React.FC<GameHUDProps> = ({
         {/* Top-Left: Opponent & Soul / Chips */}
         <div className="space-y-2 bg-[#060608]/82 border border-[#e6e2d8]/15 px-4 py-3">
           <div className="flex flex-wrap items-baseline gap-2.5">
-            <span className="text-[10px] tracking-[0.24em] uppercase text-[#8f897d]">
-              STAGE {state.stage} · R{state.roundInStage}
-            </span>
-            <span className="text-sm font-medium text-[#ebe6dc]">
-              {opponent.nameJa}
-            </span>
-            <span className="border border-[#e6e2d8]/25 px-1.5 py-0.5 text-[9px] tracking-[0.2em] uppercase text-[#cfc9bc]">
-              {diffMeta.labelEn}
-            </span>
+            {pvpInfo ? (
+              <>
+                <span className="text-[10px] tracking-[0.22em] uppercase text-[#8f897d]">
+                  {pvpInfo.mode === 'room'
+                    ? `ROOM ${pvpInfo.roomCode ?? ''}`
+                    : 'QUICK PLAY'}{' '}
+                  · R{state.roundInStage}
+                </span>
+                <span className="text-sm font-medium text-[#ebe6dc]">
+                  vs {pvpInfo.remoteName}
+                </span>
+                <span className="border border-[#e6e2d8]/25 px-1.5 py-0.5 text-[9px] tracking-[0.2em] uppercase text-[#cfc9bc]">
+                  ONLINE
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="text-[10px] tracking-[0.24em] uppercase text-[#8f897d]">
+                  STAGE {state.stage} · R{state.roundInStage}
+                </span>
+                <span className="text-sm font-medium text-[#ebe6dc]">
+                  {opponent.nameJa}
+                </span>
+                <span className="border border-[#e6e2d8]/25 px-1.5 py-0.5 text-[9px] tracking-[0.2em] uppercase text-[#cfc9bc]">
+                  {diffMeta.labelEn}
+                </span>
+              </>
+            )}
           </div>
 
           <div className="space-y-1.5">
@@ -156,6 +191,16 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 <span className="text-[10px] tracking-[0.14em] uppercase text-[#7d776c]">
                   TOOLS {opponentToolCount}
                 </span>
+                {pvpInfo && state.phase === 'betting' && (
+                  <span className="text-[10px] text-[#dcd7cc]">
+                    · {pvpInfo.oppBetLocked ? '準備完了' : '調整中'}
+                  </span>
+                )}
+                {pvpInfo && state.phase !== 'betting' && (
+                  <span className="text-[10px] text-[#a9a396] font-mono-num">
+                    · BET {pvpInfo.oppBet}
+                  </span>
+                )}
                 {state.opponentSubstituteTicketActive && (
                   <span className="text-[10px] text-[#dcd7cc]">· 代替券</span>
                 )}
@@ -331,9 +376,10 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   min={minBet}
                   max={Math.max(minBet, state.chips)}
                   step={5}
+                  disabled={Boolean(pvpInfo?.myBetLocked)}
                   value={state.currentBet}
                   onChange={(e) => onChangeBet(Number(e.target.value))}
-                  className="vb-slider w-full"
+                  className="vb-slider w-full disabled:opacity-50"
                 />
                 <span className="font-mono-num text-base text-[#ebe6dc] w-12 text-right shrink-0">
                   {state.currentBet}
@@ -345,11 +391,11 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                   <button
                     key={amt}
                     type="button"
-                    disabled={state.chips < amt}
+                    disabled={state.chips < amt || Boolean(pvpInfo?.myBetLocked)}
                     onClick={() => onChangeBet(amt)}
-                    className={`border px-2.5 py-1.5 font-mono-num text-xs cursor-pointer ${
-                      state.chips >= amt
-                        ? 'border-[#e6e2d8]/25 text-[#ccc6ba] hover:border-[#e6e2d8]/60 hover:text-white'
+                    className={`border px-2.5 py-1.5 font-mono-num text-xs ${
+                      state.chips >= amt && !pvpInfo?.myBetLocked
+                        ? 'border-[#e6e2d8]/25 text-[#ccc6ba] hover:border-[#e6e2d8]/60 hover:text-white cursor-pointer'
                         : 'border-[#e6e2d8]/10 text-[#4c4842] cursor-not-allowed'
                     }`}
                   >
@@ -358,17 +404,30 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 ))}
                 <button
                   type="button"
+                  disabled={Boolean(pvpInfo?.myBetLocked)}
                   onClick={onShuffle}
-                  className="ml-1 border border-[#e6e2d8]/35 bg-[#121217] px-3.5 py-1.5 text-xs font-display tracking-[0.18em] uppercase text-[#dcd7cc] hover:border-[#e6e2d8] hover:text-white cursor-pointer"
+                  className={`ml-1 border px-3.5 py-1.5 text-xs font-display tracking-[0.18em] uppercase ${
+                    pvpInfo?.myBetLocked
+                      ? 'border-[#e6e2d8]/15 bg-[#0c0c10] text-[#5e5950] cursor-not-allowed'
+                      : 'border-[#e6e2d8]/35 bg-[#121217] text-[#dcd7cc] hover:border-[#e6e2d8] hover:text-white cursor-pointer'
+                  }`}
                 >
                   SHUFFLE
                 </button>
                 <button
                   type="button"
                   onClick={onDeal}
-                  className="border border-[#e8e3d8] bg-[#e8e3d8] px-6 py-1.5 text-xs font-display tracking-[0.22em] uppercase text-[#050507] hover:bg-white cursor-pointer"
+                  className={`border px-6 py-1.5 text-xs font-display tracking-[0.22em] uppercase cursor-pointer whitespace-nowrap ${
+                    pvpInfo?.myBetLocked
+                      ? 'border-[#e6e2d8]/45 bg-[#16161d] text-[#ebe6dc] hover:border-[#e6e2d8]'
+                      : 'border-[#e8e3d8] bg-[#e8e3d8] text-[#050507] hover:bg-white'
+                  }`}
                 >
-                  DEAL
+                  {pvpInfo
+                    ? pvpInfo.myBetLocked
+                      ? 'WAITING FOE'
+                      : 'LOCK BET'
+                    : 'DEAL'}
                 </button>
               </div>
             </div>
@@ -403,6 +462,19 @@ export const GameHUD: React.FC<GameHUDProps> = ({
             </div>
           )}
 
+          {state.phase === 'dealerTurn' && pvpInfo && (
+            <div className="flex flex-wrap items-center justify-between gap-3 py-1">
+              <div className="text-xs text-[#9b9588]">
+                賭け金 <span className="font-mono-num text-[#ebe6dc]">{state.currentBet}</span>
+                {state.substituteTicketActive && ' · 代替券有効'}
+                {state.soulChipActive && ' · ソウルチップ賭け'}
+              </div>
+              <div className="text-xs tracking-[0.14em] uppercase text-[#dbd5c9]">
+                {pvpInfo.remoteName} IS ACTING...
+              </div>
+            </div>
+          )}
+
           {state.phase === 'roundEnd' && (
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div className="text-xs sm:text-sm text-[#e6e2d8]">
@@ -418,13 +490,17 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                           ? 'SKIPPED — '
                           : 'PUSH — '}
                 <span className="text-[#aba599]">
-                  {state.roundOutcome === 'skipped'
-                    ? state.opponentUsedWhiteCard
-                      ? '相手が白いカードで局をスキップしました。'
-                      : '白いカードによりこの局を見送りました。'
-                    : opponent[
-                        isWinOutcome(state.roundOutcome) ? 'quoteWin' : 'quoteLose'
-                      ]}
+                  {pvpInfo
+                    ? pvpInfo.oppReadyNext
+                      ? `${pvpInfo.remoteName} は次の局の準備完了`
+                      : `${pvpInfo.remoteName} が準備中です`
+                    : state.roundOutcome === 'skipped'
+                      ? state.opponentUsedWhiteCard
+                        ? '相手が白いカードで局をスキップしました。'
+                        : '白いカードによりこの局を見送りました。'
+                      : opponent[
+                          isWinOutcome(state.roundOutcome) ? 'quoteWin' : 'quoteLose'
+                        ]}
                 </span>
               </div>
               <div className="flex items-center gap-2.5 ml-auto">
@@ -438,9 +514,17 @@ export const GameHUD: React.FC<GameHUDProps> = ({
                 <button
                   type="button"
                   onClick={onNextRound}
-                  className="border border-[#e8e3d8] bg-[#e8e3d8] px-5 py-2 text-xs font-display tracking-[0.2em] uppercase text-[#050507] hover:bg-white cursor-pointer"
+                  className={`border px-5 py-2 text-xs font-display tracking-[0.2em] uppercase cursor-pointer whitespace-nowrap ${
+                    pvpInfo?.myReadyNext
+                      ? 'border-[#e6e2d8]/45 bg-[#16161d] text-[#ebe6dc] hover:border-[#e6e2d8]'
+                      : 'border-[#e8e3d8] bg-[#e8e3d8] text-[#050507] hover:bg-white'
+                  }`}
                 >
-                  NEXT ROUND
+                  {pvpInfo
+                    ? pvpInfo.myReadyNext
+                      ? 'WAITING FOE'
+                      : 'NEXT ROUND'
+                    : 'NEXT ROUND'}
                 </button>
               </div>
             </div>
