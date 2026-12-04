@@ -1,0 +1,83 @@
+@import "tailwindcss";
+
+@layer base {
+  :root {
+    --font-display: 'Cinzel', 'Cormorant Garamond', 'Shippori Mincho', Georgia, serif;
+    --font-serif: 'Cormorant Garamond', 'Shippori Mincho', Georgia, serif;
+    --font-mono: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  }
+
+  html,
+  body,
+  #root {
+    width: 100%;
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    overflow: hidden;
+    background-color: #030304;
+    color: #e6e2d8;
+    font-family: var(--font-serif);
+    -webkit-font-smoothing: antialiased;
+    user-select: none;
+  }
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+.font-serif-editorial {
+  font-family: var(--font-serif);
+}
+
+.font-mono-num {
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+/* Custom hairline scrollbar for modals */
+.vb-scroll::-webkit-scrollbar {
+  width: 5px;
+}
+
+.vb-scroll::-webkit-scrollbar-track {
+  background: rgba(10, 10, 12, 0.8);
+}
+
+.vb-scroll::-webkit-scrollbar-thumb {
+  background: rgba(212, 206, 192, 0.28);
+}
+
+.vb-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(212, 206, 192, 0.5);
+}
+
+/* Custom range slider for bet amount */
+input[type='range'].vb-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  cursor: pointer;
+}
+
+input[type='range'].vb-slider::-webkit-slider-runnable-track {
+  height: 2px;
+  background: rgba(212, 206, 192, 0.25);
+}
+
+input[type='range'].vb-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 9999px;
+  background: #e6e2d8;
+  border: 2px solid #050507;
+  margin-top: -6px;
+  transition: transform 150ms ease;
+}
+
+input[type='range'].vb-slider::-webkit-slider-thumb:hover {
+  transform: scale(1.18);
+}

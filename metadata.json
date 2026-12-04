@@ -1,0 +1,6 @@
+{
+  "name": "VantablackJack",
+  "description": "A quiet, atmospheric 3D first-person Blackjack card game set in a world that absorbs 99.965% of light, featuring tactile tabletop tools and monochrome line-art opponents.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
